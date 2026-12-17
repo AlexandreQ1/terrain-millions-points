@@ -1,0 +1,805 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Terrain — banc de mesure</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1016; color: #e8eef5;
+      font: 13px/1.35 "Segoe UI", system-ui, sans-serif; user-select: none; }
+    canvas { display: block; }
+    #hud { position: fixed; top: 12px; left: 12px; z-index: 10; background: rgba(8, 12, 18, .84);
+      border: 1px solid #2a3a4d; border-radius: 8px; padding: 12px 14px; min-width: 520px;
+      max-width: min(94vw, 980px); backdrop-filter: blur(4px); pointer-events: none; }
+    #hud h1 { font-size: 14px; margin: 0 0 6px; letter-spacing: .02em; }
+    #meta { color: #8fa3b8; font-size: 11px; margin-bottom: 8px; white-space: pre-wrap; }
+    #status { font-weight: 600; margin: 6px 0; color: #ffd479; }
+    #live { font-variant-numeric: tabular-nums; margin: 6px 0; color: #9fd3ff; min-height: 18px; }
+    #lod { color: #9fd3ff; font-size: 11.5px; margin: 4px 0; min-height: 16px; }
+    table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+    th, td { border-top: 1px solid #223142; padding: 4px 6px; text-align: right; font-size: 11.5px;
+      white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; }
+    th { color: #8fa3b8; font-weight: 600; }
+    #done { color: #7dff9a; font-weight: 700; margin-top: 8px; min-height: 18px; }
+    #note { color: #6d8196; font-size: 10.5px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <h1>Terrain — banc de mesure</h1>
+    <div id="meta"></div>
+    <div id="status">Initialisation…</div>
+    <div id="live"></div>
+    <div id="lod"></div>
+    <table id="results">
+      <thead>
+        <tr>
+          <th>Test</th><th>Éléments</th><th>Gén. ms</th><th>FPS moyen</th>
+          <th>FPS médian</th><th>p95 ms</th><th>p99 ms</th><th>Draw</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div id="done"></div>
+    <div id="note">Points = nuage. Surface = maillage indexé (2 triangles par cellule).
+      Orbite automatique ; vsync décroché ; mesure synchronisée GPU (gl.finish) — médiane, p95 et p99.
+      Touches : C contours on/off, ↑/↓ espacement 50/25/10/5/1 m, 0 auto.</div>
+  </div>
+
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three.module.js" } }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from './vendor/OrbitControls.js';
+    import { LineSegments2 } from './vendor/LineSegments2.js';
+    import { LineSegmentsGeometry } from './vendor/LineSegmentsGeometry.js';
+    import { LineMaterial } from './vendor/LineMaterial.js';
+
+    const params = new URLSearchParams(location.search);
+    const SEED = parseInt(params.get('seed') || '1337', 10);
+    const MEASURE_MS = parseInt(params.get('measure') || '8000', 10);
+    const WARMUP_MS = parseInt(params.get('warmup') || '3000', 10);
+
+    const MAX_H = 900;
+    const EXTENT_X = 6000;
+    const EXTENT_Z = 3000;
+    const FIELD_W = 1025;
+    const FIELD_H = 513;
+    const FIELD = new Float32Array(FIELD_W * FIELD_H);
+
+    const DEFAULT_TESTS = [
+      { mode: 'points', n: 1000000 },
+      { mode: 'points', n: 5000000 },
+      { mode: 'points', n: 10000000 },
+      { mode: 'surface', n: 2000000 },
+      { mode: 'surface', n: 5000000 },
+    ];
+    const testsParam = params.get('tests');
+    const TESTS = testsParam
+      ? testsParam.split(',').map((s) => {
+          const [mode, n] = s.split(':');
+          return { mode, n: parseInt(n, 10) };
+        })
+      : DEFAULT_TESTS;
+
+    const MANUAL = params.get('manual') === '1';
+    const MANUAL_MODE = params.get('mode') || 'surface';
+    const MANUAL_N = parseInt(params.get('n') || '5000000', 10);
+    const CONTOUR_SPEC = (params.get('contours') || (MANUAL ? 'auto' : '0')).toLowerCase();
+    const CONTOUR_STEPS = CONTOUR_SPEC === 'auto'
+      ? [50, 25, 10, 5, 1]
+      : (parseInt(CONTOUR_SPEC, 10) > 0 ? [parseInt(CONTOUR_SPEC, 10)] : []);
+    const START_DIST = parseFloat(params.get('dist') || '0');
+
+    const metaEl = document.getElementById('meta');
+    const statusEl = document.getElementById('status');
+    const liveEl = document.getElementById('live');
+    const lodEl = document.getElementById('lod');
+    const tbody = document.querySelector('#results tbody');
+    const doneEl = document.getElementById('done');
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      stencil: false,
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b1016);
+    scene.fog = new THREE.Fog(0x0b1016, EXTENT_X * 1.6, EXTENT_X * 3.4);
+
+    const camera = new THREE.PerspectiveCamera(
+      50,
+      window.innerWidth / window.innerHeight,
+      5,
+      30000,
+    );
+    camera.position.set(EXTENT_X * 0.72, MAX_H * 3.0, EXTENT_Z * 1.65);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, MAX_H * 0.25, 0);
+    controls.enableDamping = false;
+    controls.maxPolarAngle = Math.PI * 0.49;
+    controls.minDistance = 200;
+    controls.maxDistance = 26000;
+    controls.autoRotate = false;
+    controls.update();
+
+    scene.add(new THREE.HemisphereLight(0xcfe0ff, 0x2b2418, 1.35));
+    const sun = new THREE.DirectionalLight(0xfff0d5, 2.4);
+    sun.position.set(-5000, 7000, 3500);
+    scene.add(sun);
+
+    const gl = renderer.getContext();
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+    metaEl.textContent =
+      `GPU : ${gpu}\n` +
+      `Canvas : ${renderer.domElement.width} × ${renderer.domElement.height} px — ` +
+      `DPR ${window.devicePixelRatio} — fenêtre ${window.innerWidth} × ${window.innerHeight}`;
+
+    // --- Bruit déterministe -------------------------------------------------
+    function hash2(x, y, seed) {
+      let h = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263) ^ Math.imul(seed | 0, 69069);
+      h = Math.imul(h ^ (h >>> 13), 1274126177);
+      h ^= h >>> 16;
+      return (h >>> 0) / 4294967295;
+    }
+    function smooth(t) { return t * t * (3 - 2 * t); }
+    function valueNoise(x, y, seed) {
+      const ix = Math.floor(x), iy = Math.floor(y);
+      const fx = x - ix, fy = y - iy;
+      const a = hash2(ix, iy, seed), b = hash2(ix + 1, iy, seed);
+      const c = hash2(ix, iy + 1, seed), d = hash2(ix + 1, iy + 1, seed);
+      const u = smooth(fx), v = smooth(fy);
+      return a * (1 - u) * (1 - v) + b * u * (1 - v) + c * (1 - u) * v + d * u * v;
+    }
+    function fbm(x, y, seed, octaves) {
+      let amp = 0.5, freq = 1, sum = 0, norm = 0;
+      for (let o = 0; o < octaves; o++) {
+        sum += amp * valueNoise(x * freq, y * freq, seed + o * 101);
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2;
+      }
+      return sum / norm;
+    }
+    function terrainHeight(u, v) {
+      const nx = u * 5.5, nz = v * 3.2;
+      const base = fbm(nx, nz, SEED, 6);
+      let ridged = fbm(nx * 2 + 13.7, nz * 2 + 7.3, SEED + 31, 5);
+      ridged = 1 - Math.abs(2 * ridged - 1);
+      const env = Math.exp(-Math.pow((v - 0.55) * 3.1, 2));
+      const peaks = 0.58 + 0.42 * Math.sin(u * Math.PI * 3.0 + SEED * 0.001);
+      let h = (base * 0.42 + ridged * 0.58) * env * peaks;
+      h = Math.pow(Math.max(h, 0), 1.12);
+      return h * MAX_H;
+    }
+    function buildField() {
+      const t0 = performance.now();
+      for (let j = 0; j < FIELD_H; j++) {
+        const v = j / (FIELD_H - 1);
+        for (let i = 0; i < FIELD_W; i++) {
+          FIELD[j * FIELD_W + i] = terrainHeight(i / (FIELD_W - 1), v);
+        }
+      }
+      return performance.now() - t0;
+    }
+    function sampleField(u, v) {
+      const fx = Math.min(Math.max(u, 0), 1) * (FIELD_W - 1);
+      const fz = Math.min(Math.max(v, 0), 1) * (FIELD_H - 1);
+      const ix = Math.min(Math.floor(fx), FIELD_W - 2);
+      const iz = Math.min(Math.floor(fz), FIELD_H - 2);
+      const tx = fx - ix, tz = fz - iz;
+      const a = FIELD[iz * FIELD_W + ix], b = FIELD[iz * FIELD_W + ix + 1];
+      const c = FIELD[(iz + 1) * FIELD_W + ix], d = FIELD[(iz + 1) * FIELD_W + ix + 1];
+      return (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
+    }
+    function writeColor(y, out, o) {
+      const t = Math.min(Math.max(y / MAX_H, 0), 1);
+      let r, g, b;
+      if (t < 0.35) {
+        const k = t / 0.35;
+        r = 34 + (96 - 34) * k; g = 92 + (120 - 92) * k; b = 44 + (58 - 44) * k;
+      } else if (t < 0.7) {
+        const k = (t - 0.35) / 0.35;
+        r = 96 + (138 - 96) * k; g = 120 + (126 - 120) * k; b = 58 + (112 - 58) * k;
+      } else {
+        const k = (t - 0.7) / 0.3;
+        r = 138 + (242 - 138) * k; g = 126 + (246 - 126) * k; b = 112 + (250 - 112) * k;
+      }
+      out[o] = r; out[o + 1] = g; out[o + 2] = b;
+    }
+    function gridFor(n) {
+      const aspect = EXTENT_X / EXTENT_Z;
+      const cols = Math.max(2, Math.round(Math.sqrt(n * aspect)));
+      const rows = Math.max(2, Math.round(n / cols));
+      return { cols, rows, count: cols * rows };
+    }
+
+    // --- Construction des deux représentations ------------------------------
+    function buildPoints(n) {
+      const { cols, rows, count } = gridFor(n);
+      const pos = new Float32Array(count * 3);
+      const col = new Uint8Array(count * 3);
+      const dx = EXTENT_X / (cols - 1);
+      const dz = EXTENT_Z / (rows - 1);
+      let p = 0;
+      for (let j = 0; j < rows; j++) {
+        const v = j / (rows - 1);
+        for (let i = 0; i < cols; i++) {
+          const u = i / (cols - 1);
+          const x = (u - 0.5) * EXTENT_X + (hash2(i, j, SEED + 11) - 0.5) * dx * 0.7;
+          const z = (v - 0.5) * EXTENT_Z + (hash2(i, j, SEED + 23) - 0.5) * dz * 0.7;
+          const y = sampleField(u, v);
+          pos[p] = x; pos[p + 1] = y; pos[p + 2] = z;
+          writeColor(y, col, p);
+          p += 3;
+        }
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
+      geo.computeBoundingSphere();
+      const mat = new THREE.PointsMaterial({
+        size: 1.6,
+        sizeAttenuation: false,
+        vertexColors: true,
+      });
+      return { obj: new THREE.Points(geo, mat), count, cols, rows };
+    }
+
+    function buildSurface(n) {
+      const { cols, rows, count } = gridFor(n);
+      const pos = new Float32Array(count * 3);
+      const col = new Uint8Array(count * 3);
+      let p = 0;
+      for (let j = 0; j < rows; j++) {
+        const v = j / (rows - 1);
+        for (let i = 0; i < cols; i++) {
+          const u = i / (cols - 1);
+          const x = (u - 0.5) * EXTENT_X;
+          const z = (v - 0.5) * EXTENT_Z;
+          const y = sampleField(u, v);
+          pos[p] = x; pos[p + 1] = y; pos[p + 2] = z;
+          writeColor(y, col, p);
+          p += 3;
+        }
+      }
+      const idx = new Uint32Array((cols - 1) * (rows - 1) * 6);
+      let k = 0;
+      for (let j = 0; j < rows - 1; j++) {
+        for (let i = 0; i < cols - 1; i++) {
+          const a = j * cols + i, b = a + 1, c = a + cols, d = c + 1;
+          idx[k++] = a; idx[k++] = c; idx[k++] = b;
+          idx[k++] = b; idx[k++] = c; idx[k++] = d;
+        }
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
+      geo.setIndex(new THREE.BufferAttribute(idx, 1));
+      geo.computeVertexNormals();
+      geo.computeBoundingSphere();
+      const mat = new THREE.MeshLambertMaterial({ vertexColors: true });
+      return { obj: new THREE.Mesh(geo, mat), count, cols, rows, tris: idx.length / 3 };
+    }
+
+    // --- Courbes de niveau : génération, habillage, LOD --------------------
+    const labelTextures = new Map();
+
+    function labelTexture(text) {
+      let tex = labelTextures.get(text);
+      if (tex) return tex;
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = 'rgba(255, 248, 230, 0.94)';
+      ctx.fillRect(2, 2, 252, 60);
+      ctx.strokeStyle = '#8a2f00';
+      ctx.lineWidth = 6;
+      ctx.strokeRect(3, 3, 250, 58);
+      ctx.fillStyle = '#5a2600';
+      ctx.font = 'bold 38px "Segoe UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 128, 34);
+      tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.minFilter = THREE.LinearFilter;
+      labelTextures.set(text, tex);
+      return tex;
+    }
+
+    function makeLabel(text, x, y, z) {
+      const mat = new THREE.SpriteMaterial({
+        map: labelTexture(text),
+        transparent: true,
+        depthTest: true,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.position.set(x, y, z);
+      sprite.scale.set(220, 55, 1);
+      sprite.renderOrder = 4;
+      return sprite;
+    }
+
+    function buildContourSet(step) {
+      const t0 = performance.now();
+      const minorPositions = [];
+      const majorPositions = [];
+      const majorSamples = [];
+      let maxH = 0;
+      for (let i = 0; i < FIELD.length; i++) if (FIELD[i] > maxH) maxH = FIELD[i];
+      const levelCount = Math.floor(maxH / step);
+      let segments = 0;
+
+      for (let j = 0; j < FIELD_H - 1; j++) {
+        const z0 = (j / (FIELD_H - 1) - 0.5) * EXTENT_Z;
+        const z1 = ((j + 1) / (FIELD_H - 1) - 0.5) * EXTENT_Z;
+        for (let i = 0; i < FIELD_W - 1; i++) {
+          const ha = FIELD[j * FIELD_W + i];
+          const hb = FIELD[j * FIELD_W + i + 1];
+          const hc = FIELD[(j + 1) * FIELD_W + i];
+          const hd = FIELD[(j + 1) * FIELD_W + i + 1];
+          const hmin = Math.min(ha, hb, hc, hd);
+          const hmax = Math.max(ha, hb, hc, hd);
+          if (hmax - hmin < 1e-9) continue;
+
+          const x0 = (i / (FIELD_W - 1) - 0.5) * EXTENT_X;
+          const x1 = ((i + 1) / (FIELD_W - 1) - 0.5) * EXTENT_X;
+          let level = Math.floor(hmin / step) * step + step;
+
+          for (; level < hmax; level += step) {
+            const isMajor = Math.round(level) % 250 === 0;
+            const aAbove = ha > level;
+            const bAbove = hb > level;
+            const cAbove = hc > level;
+            const dAbove = hd > level;
+            const pts = [];
+            if (aAbove !== bAbove) {
+              const t = (level - ha) / (hb - ha);
+              pts.push(x0 + t * (x1 - x0), z0);
+            }
+            if (bAbove !== dAbove) {
+              const t = (level - hb) / (hd - hb);
+              pts.push(x1, z0 + t * (z1 - z0));
+            }
+            if (cAbove !== dAbove) {
+              const t = (level - hc) / (hd - hc);
+              pts.push(x0 + t * (x1 - x0), z1);
+            }
+            if (aAbove !== cAbove) {
+              const t = (level - ha) / (hc - ha);
+              pts.push(x0, z0 + t * (z1 - z0));
+            }
+            if (pts.length < 4) continue;
+            const y = level + 1.5;
+            const target = isMajor ? majorPositions : minorPositions;
+            for (let k = 0; k < pts.length; k += 4) {
+              if (k + 3 >= pts.length) break;
+              target.push(pts[k], y, pts[k + 1], pts[k + 2], y, pts[k + 3]);
+              if (isMajor) {
+                majorSamples.push({
+                  level: Math.round(level),
+                  x: (pts[k] + pts[k + 2]) * 0.5,
+                  z: (pts[k + 1] + pts[k + 3]) * 0.5,
+                });
+              }
+              segments++;
+            }
+          }
+        }
+      }
+
+      const minorGeo = new THREE.BufferGeometry();
+      minorGeo.setAttribute(
+        'position',
+        new THREE.BufferAttribute(new Float32Array(minorPositions), 3),
+      );
+      minorGeo.computeBoundingSphere();
+      const minorMat = new THREE.LineBasicMaterial({ color: 0xffa040, depthWrite: false });
+      const minorObj = new THREE.LineSegments(minorGeo, minorMat);
+      minorObj.renderOrder = 2;
+      minorObj.frustumCulled = false;
+
+      let majorObj = null;
+      if (majorPositions.length >= 6) {
+        const majorGeo = new LineSegmentsGeometry();
+        majorGeo.setPositions(new Float32Array(majorPositions));
+        const majorMat = new LineMaterial({
+          color: 0x8a2f00,
+          linewidth: 2.5,
+          worldUnits: false,
+          depthWrite: false,
+        });
+        majorMat.resolution.set(window.innerWidth, window.innerHeight);
+        majorObj = new LineSegments2(majorGeo, majorMat);
+        majorObj.renderOrder = 3;
+        majorObj.frustumCulled = false;
+      }
+
+      const labels = new THREE.Group();
+      const byLevel = new Map();
+      for (const s of majorSamples) {
+        let arr = byLevel.get(s.level);
+        if (!arr) {
+          arr = [];
+          byLevel.set(s.level, arr);
+        }
+        arr.push(s);
+      }
+      for (const [level, arr] of byLevel) {
+        const n = Math.min(6, arr.length);
+        for (let q = 0; q < n; q++) {
+          const s = arr[Math.floor(((q + 1) / (n + 1)) * arr.length)];
+          if (!s) continue;
+          const sprite = makeLabel(`${level} m`, s.x, level + 6, s.z);
+          sprite.userData.rank = q;
+          labels.add(sprite);
+        }
+      }
+      labels.visible = false;
+
+      return {
+        step,
+        minorObj,
+        majorObj,
+        labels,
+        segments,
+        levels: levelCount,
+        genMs: performance.now() - t0,
+      };
+    }
+
+    function setContoursVisible(v) {
+      contourVisible = v;
+      for (const set of contourSets) {
+        const on = v && set.step === activeStep;
+        set.minorObj.visible = on;
+        if (set.majorObj) set.majorObj.visible = on;
+        set.labels.visible = on;
+      }
+      updateLodHud();
+    }
+
+    function applyContours(step) {
+      activeStep = step;
+      for (const set of contourSets) {
+        const on = contourVisible && set.step === step;
+        set.minorObj.visible = on;
+        if (set.majorObj) set.majorObj.visible = on;
+        set.labels.visible = on;
+      }
+      updateLodHud();
+    }
+
+    function pickStep(dist) {
+      if (forcedStep !== null) return forcedStep;
+      const order = [50, 25, 10, 5, 1];
+      const limits = [5000, 3000, 1800, 1000];
+      let idx = order.indexOf(activeStep);
+      if (idx < 0) idx = 0;
+      while (idx > 0 && dist > limits[idx - 1] + 100) idx--;
+      while (idx < order.length - 1 && dist < limits[idx] - 100) idx++;
+      return order[idx];
+    }
+
+    function updateLodHud() {
+      if (!contourSets.length) {
+        lodEl.textContent = '';
+        return;
+      }
+      const dist = camera.position.distanceTo(controls.target);
+      const mode = forcedStep !== null ? 'forcé' : 'auto';
+      lodEl.textContent =
+        `Contours : ${activeStep ?? '—'} m — distance ${Math.round(dist)} m (${mode})` +
+        ' — ↑/↓ espacement, 0 auto, C on/off';
+    }
+
+    function updateLabels() {
+      const fovRad = THREE.MathUtils.degToRad(camera.fov);
+      const dist = camera.position.distanceTo(controls.target);
+      const maxLabels = dist > 5000 ? 2 : dist > 2500 ? 4 : 6;
+      for (const set of contourSets) {
+        if (!set.labels.visible) continue;
+        for (const sprite of set.labels.children) {
+          sprite.visible = (sprite.userData.rank ?? 0) < maxLabels;
+          if (!sprite.visible) continue;
+          const d = camera.position.distanceTo(sprite.position);
+          const h = 2 * d * Math.tan(fovRad / 2) * (30 / window.innerHeight);
+          sprite.scale.set(h * 4, h, 1);
+        }
+      }
+    }
+
+    function updateContours() {
+      if (!contourSets.length) return;
+      if (forcedStep === null) {
+        const dist = camera.position.distanceTo(controls.target);
+        const step = pickStep(dist);
+        if (step !== activeStep && contourSets.some((s) => s.step === step)) {
+          applyContours(step);
+        }
+      }
+      updateLabels();
+    }
+
+    // --- Mesure -------------------------------------------------------------
+    let current = null;
+    let contourSets = [];
+    let contourVisible = true;
+    let activeStep = null;
+    let forcedStep = null;
+    let measuring = false;
+    let sync = false;
+    let manual = false;
+    let lastManual = 0;
+    let frames = [];
+    let lastFrame = 0;
+    let roll = [];
+    let lastHud = 0;
+
+    function stats(list) {
+      if (!list.length) return null;
+      const arr = list.slice().sort((a, b) => a - b);
+      const n = arr.length;
+      const mean = arr.reduce((s, x) => s + x, 0) / n;
+      const median = arr[Math.floor(n * 0.5)];
+      const p95 = arr[Math.min(n - 1, Math.floor(n * 0.95))];
+      const p99 = arr[Math.min(n - 1, Math.floor(n * 0.99))];
+      return {
+        avgFps: 1000 / mean,
+        medianFps: 1000 / median,
+        medianMs: median,
+        p95Ms: p95,
+        p99Ms: p99,
+        n,
+      };
+    }
+    function startMeasure() {
+      frames = [];
+      roll = [];
+      lastFrame = performance.now();
+      measuring = true;
+    }
+    function stopMeasure() {
+      measuring = false;
+      return stats(frames);
+    }
+    function animate() {
+      requestAnimationFrame(animate);
+      const t = performance.now();
+      // En navigation libre, on recadence à ~60 fps : le vsync est coupé pour la mesure.
+      if (manual && t - lastManual < 16.0) return;
+      lastManual = t;
+      controls.update();
+      renderer.render(scene, camera);
+      // Mesure honnête : on attend la fin réelle du travail GPU avant d'horodater.
+      if (sync) gl.finish();
+      updateContours();
+      const now = performance.now();
+      if (measuring) {
+        const dt = lastFrame > 0 ? now - lastFrame : 0;
+        lastFrame = now;
+        if (dt > 0) { frames.push(dt); roll.push(dt); if (roll.length > 40) roll.shift(); }
+      }
+      if (now - lastHud > 250) {
+        lastHud = now;
+        if (roll.length > 5) {
+          const avg = roll.reduce((s, x) => s + x, 0) / roll.length;
+          liveEl.textContent =
+            `En direct : ${(1000 / avg).toFixed(1)} fps — ${avg.toFixed(2)} ms/frame — ` +
+            `${frames.length} images mesurées`;
+        }
+        updateLodHud();
+      }
+    }
+    requestAnimationFrame(animate);
+
+    function fmt(n) { return n.toLocaleString('fr-FR'); }
+    function wait(ms) { return new Promise((r) => setTimeout(r, ms)); }
+    function nextPaint() {
+      return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }
+    function addRow(label, built, genMs, s, info, isSurface) {
+      const tr = document.createElement('tr');
+      const elements = `${fmt(built.count)} ${isSurface ? 'vtx' : 'pts'}`;
+      const draw = isSurface
+        ? `${info.calls} / ${fmt(Math.round(info.triangles))} tri`
+        : `${info.calls} / ${fmt(info.points)} pts`;
+      const cells = [
+        label,
+        elements,
+        genMs.toFixed(0),
+        s ? s.avgFps.toFixed(1) : '—',
+        s ? s.medianFps.toFixed(1) : '—',
+        s ? s.p95Ms.toFixed(2) : '—',
+        s ? s.p99Ms.toFixed(2) : '—',
+        draw,
+      ];
+      for (const c of cells) {
+        const td = document.createElement('td');
+        td.textContent = c;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+
+    async function runOne(test, i, total) {
+      const isSurface = test.mode === 'surface';
+      const base = isSurface ? 'Surface' : 'Points';
+      const suffix = contourSets.length
+        ? (CONTOUR_SPEC === 'auto' ? ' +Cauto' : ` +C${contourSets[0].step}`)
+        : '';
+      const label = base + suffix;
+      statusEl.textContent = `Test ${i + 1}/${total} — génération ${base} ${fmt(test.n)}…`;
+      liveEl.textContent = '';
+      await nextPaint();
+
+      const t0 = performance.now();
+      const built = isSurface ? buildSurface(test.n) : buildPoints(test.n);
+      const genMs = performance.now() - t0;
+
+      if (current) {
+        scene.remove(current);
+        current.geometry.dispose();
+        current.material.dispose();
+        current = null;
+      }
+      current = built.obj;
+      scene.add(current);
+
+      controls.target.set(0, MAX_H * 0.25, 0);
+      camera.position.set(EXTENT_X * 0.72, MAX_H * 3.0, EXTENT_Z * 1.65);
+      controls.update();
+      renderer.render(scene, camera); // téléverse les buffers une fois
+
+      statusEl.textContent =
+        `Test ${i + 1}/${total} — ${label} ${fmt(built.count)} — échauffement ${WARMUP_MS / 1000} s`;
+      sync = true;
+      await wait(WARMUP_MS);
+
+      statusEl.textContent =
+        `Test ${i + 1}/${total} — ${label} ${fmt(built.count)} — ` +
+        `mesure ${MEASURE_MS / 1000} s (orbite auto)`;
+      controls.autoRotate = true;
+      controls.autoRotateSpeed = 3.5;
+      startMeasure();
+      await wait(MEASURE_MS);
+      const s = stopMeasure();
+      sync = false;
+      controls.autoRotate = false;
+
+      const info = renderer.info.render;
+      addRow(label, built, genMs, s, info, isSurface);
+      await wait(250);
+    }
+
+    const STEP_ORDER = [50, 25, 10, 5, 1];
+
+    function cycleStep(delta) {
+      const available = STEP_ORDER.filter((s) => contourSets.some((c) => c.step === s));
+      if (!available.length) return;
+      let idx = available.indexOf(activeStep);
+      if (idx < 0) idx = 0;
+      idx = Math.min(available.length - 1, Math.max(0, idx + delta));
+      forcedStep = available[idx];
+      applyContours(forcedStep);
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        cycleStep(e.key === 'ArrowUp' ? -1 : 1);
+        return;
+      }
+      if (e.key === 'c' || e.key === 'C') {
+        setContoursVisible(!contourVisible);
+        doneEl.textContent = contourVisible
+          ? 'Contours affichés — C pour masquer.'
+          : 'Contours masqués — C pour afficher.';
+        return;
+      }
+      if (!contourSets.length) return;
+      if (e.key === '0') {
+        forcedStep = null;
+        applyContours(pickStep(camera.position.distanceTo(controls.target)));
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      for (const set of contourSets) {
+        if (set.majorObj && set.majorObj.material.resolution) {
+          set.majorObj.material.resolution.set(window.innerWidth, window.innerHeight);
+        }
+      }
+    });
+
+    (async () => {
+      statusEl.textContent = 'Génération du champ de hauteurs…';
+      await nextPaint();
+      const fieldMs = buildField();
+      metaEl.textContent += `\nChamp : ${FIELD_W} × ${FIELD_H} (${fieldMs.toFixed(0)} ms) — graine ${SEED}`;
+
+      for (const step of CONTOUR_STEPS) {
+        statusEl.textContent = `Génération des contours (${step} m)…`;
+        await nextPaint();
+        const c = buildContourSet(step);
+        contourSets.push(c);
+        scene.add(c.minorObj);
+        if (c.majorObj) scene.add(c.majorObj);
+        scene.add(c.labels);
+        metaEl.textContent +=
+          `\nContours ${step} m : ${fmt(c.levels)} niveaux, ${fmt(c.segments)} segments, ` +
+          `${c.genMs.toFixed(0)} ms`;
+      }
+      if (contourSets.length) {
+        if (CONTOUR_SPEC === 'auto') {
+          forcedStep = null;
+          applyContours(50);
+        } else {
+          forcedStep = contourSets[0].step;
+          applyContours(forcedStep);
+        }
+      }
+
+      if (MANUAL) {
+        const label = MANUAL_MODE === 'points' ? 'Points' : 'Surface';
+        statusEl.textContent = `Mode manuel — génération ${label} ${fmt(MANUAL_N)}…`;
+        await nextPaint();
+        const built = MANUAL_MODE === 'points' ? buildPoints(MANUAL_N) : buildSurface(MANUAL_N);
+        current = built.obj;
+        scene.add(current);
+        controls.target.set(0, MAX_H * 0.25, 0);
+        camera.position.set(EXTENT_X * 0.72, MAX_H * 3.0, EXTENT_Z * 1.65);
+        if (START_DIST > 0) {
+          const dir = camera.position.clone().sub(controls.target).normalize();
+          camera.position.copy(controls.target).addScaledVector(dir, START_DIST);
+        }
+        controls.update();
+        renderer.render(scene, camera);
+        controls.enableDamping = true;
+        controls.rotateSpeed = 0.8;
+        controls.zoomSpeed = 0.8;
+        manual = true;
+        lastManual = 0;
+        statusEl.textContent =
+          `Mode manuel — ${label} ${fmt(built.count)}` +
+          (contourSets.length
+            ? ` + contours ${CONTOUR_SPEC === 'auto' ? 'auto 50/25/10/5/1 m' : contourSets[0].step + ' m'}`
+            : '') +
+          ` — glisser pour orbiter, molette pour zoomer, C contours, ↑/↓ espacement, 0 auto.`;
+        doneEl.textContent = 'Navigation libre, recadencée à ~60 fps. C on/off, ↑/↓ espacement, 0 auto.';
+        document.title = 'BENCH MANUAL';
+        return;
+      }
+
+      for (let i = 0; i < TESTS.length; i++) await runOne(TESTS[i], i, TESTS.length);
+      doneEl.textContent = 'TERMINÉ — navigation libre à ~60 fps. C on/off, ↑/↓ espacement, 0 auto.';
+      document.title = 'BENCH DONE';
+      controls.autoRotate = false;
+      controls.enableDamping = true;
+      controls.rotateSpeed = 0.8;
+      controls.zoomSpeed = 0.8;
+      controls.target.set(0, MAX_H * 0.25, 0);
+      camera.position.set(EXTENT_X * 0.72, MAX_H * 3.0, EXTENT_Z * 1.65);
+      controls.update();
+      manual = true;
+      lastManual = 0;
+    })();
+  </script>
+</body>
+</html>

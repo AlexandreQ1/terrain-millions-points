@@ -1,0 +1,14 @@
+{
+  "name": "terrain-millions-points",
+  "version": "1.0.0",
+  "description": "Terrain de plusieurs millions de points à 60+ fps — banc de mesure Three.js / WebGL2 (Electron)",
+  "license": "MIT",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "43.2.0"
+  }
+}
